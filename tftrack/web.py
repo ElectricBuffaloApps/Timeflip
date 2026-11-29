@@ -693,8 +693,11 @@ def invoice_page(inv: dict) -> str:
                 continue
             over = w["worked_s"] - w["max_s"]
             extra = next((x["seconds"] for x in al["carry"]["by_week"] if x["monday"] == w["monday"]), 0)
+            shared = f', {_hm(w["handover_s"])} of it unused last month' if w.get("handover_s") else ""
             note += (f' <span class="tag{" adj" if over > 0 else ""}">({esc(al["name"])} {_hm(w["worked_s"])} of '
-                     f'{_hm(w["max_s"])} max{f" · {_hm(over)} over" if over > 0 else ""}'
+                     f'{_hm(w["max_s"])} max'
+                     f'{shared}'
+                     f'{f" · {_hm(over)} over" if over > 0 else ""}'
                      f'{f" · +{_hm(extra)} carried over" if extra else ""})</span>')
         gap = short.get(monday.isoformat(), 0)
         part = split.get(monday.isoformat())
@@ -804,8 +807,12 @@ def invoice_page(inv: dict) -> str:
         rolling = f' · rolling over {_hm(al["rolling_s"])}' if al["rolling_s"] else ""
         if al.get("banked_s"):
             rolling += f' · {_hm(al["banked_s"])} over the weekly hours banked automatically'
+        shared = (f', plus {_hm(al["handover_s"])} unused in the week shared with last month'
+                  if al.get("handover_s") else "")
         summary += (f'<div class="allow"><b>{esc(task)}, {month:%B %Y}:</b> max {_hm(al["max_s"])} '
-                    f'({al["working_days"]} working days) · charging {_hm(al["charging_s"])}{added}{rolling} · {state}'
+                    f'({al["working_days"]} working days'
+                    f'{shared}'
+                    f') · charging {_hm(al["charging_s"])}{added}{rolling} · {state}'
                     f' · <a href="/carried">Carried hours ledger</a></div>'
                     + _carry_box(inv, al))
     table = summary + f"""<div class="card"><table><thead><tr><th>Date</th><th>Time</th><th>Task</th><th class=n>Duration</th><th></th></tr></thead>

@@ -715,6 +715,38 @@ class AllowanceTest(unittest.TestCase):
         self.assertEqual((w["monday"], w["from"], w["working_days"], w["max_s"], w["worked_s"]),
                          ("2026-08-31", "2026-09-01", 4, 45 * 60, 5 * 3600))
 
+    def test_a_week_shared_by_two_months_hands_its_unused_hours_on(self):
+        from tftrack import web
+        at = lambda m, d, h, mi=0: datetime(2026, m, d, h, mi).astimezone().astimezone(UTC).isoformat()
+        self.store = make_store([
+            {"id": 1, "taskId": 1, "startedAt": at(10, 27, 9), "duration": 105 * 60},     # 1h 45m in October's part
+            {"id": 2, "taskId": 1, "startedAt": at(11, 1, 19, 40), "duration": 260 * 60},  # Sun 1 Nov: 4h 20m -> 4h 30m
+        ], tasks=[{"id": 1, "name": "Justin", "tag": "HTB"}])
+        self.conf["limits"] = [{"client": "HTB", "weekly_hours": 6, "allowance": True, "allowance_start": "2026-10"}]
+        octo = self._inv(10)["allowance"]
+        self.assertEqual((octo["weeks"][-1]["monday"], octo["weeks"][-1]["max_s"], octo["handover_s"]),
+                         ("2026-10-26", 6 * 3600, 0))
+        nov = self._inv(11)
+        al, w = nov["allowance"], nov["allowance"]["weeks"][0]
+        # the week's 6h less October's 1h 45m: 4h 15m for the Sunday, where its own working days gave it none
+        self.assertEqual((w["monday"], w["working_days"], w["max_s"], w["worked_s"]),
+                         ("2026-10-26", 0, 255 * 60, 270 * 60))
+        self.assertEqual((al["working_days"], al["handover_s"], al["max_s"]), (21, 255 * 60, (25 * 60 + 255) * 60))
+        self.assertEqual(al["weeks"][1]["max_s"], 6 * 3600)   # later weeks are untouched
+        orig, web._task_options = web._task_options, lambda: ""
+        try:
+            page = web.invoice_page(nov)
+        finally:
+            web._task_options = orig
+        self.assertIn("4h 30m of 4h 15m max, 4h 15m of it unused last month · 0h 15m over", page)
+        self.assertIn("plus 4h 15m unused in the week shared with last month", page)
+        # carried hours October added into that week are used up first, so they can't be used twice
+        self.store.set_rolled(1, "carried", "2026-10-27")   # 1h 45m off October: its week now has 6h spare
+        self.store.set_carry_added("HTB", "2026-10", 105 * 60)
+        octo = self._inv(10)["allowance"]
+        placed = sum(x["seconds"] for x in octo["carry"]["by_week"] if x["monday"] == "2026-10-26")
+        self.assertEqual(self._inv(11)["allowance"]["handover_s"], 6 * 3600 - placed)
+
     def test_roll_over_ticks_build_a_balance_added_with_buttons(self):
         from tftrack import web
         from tftrack.reports import invoice_lines

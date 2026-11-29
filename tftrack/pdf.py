@@ -334,7 +334,9 @@ def invoice_pdf(inv: dict, brand: Brand | None = None) -> bytes:
         state = f"{_hm(over)} over the max" if over > 0 else f"{_hm(-over)} under the max"
         added = al["carry"]["added_s"]
         extra = (f" (incl. {_hm(added)} carried over)" if added else "")
-        t.note(f"max {_hm(al['max_s'])} ({al['working_days']} working days) · charging {_hm(al['charging_s'])}"
+        shared = (f", plus {_hm(al['handover_s'])} unused in the week shared with last month"
+                  if al.get("handover_s") else "")
+        t.note(f"max {_hm(al['max_s'])} ({al['working_days']} working days{shared}) · charging {_hm(al['charging_s'])}"
                f"{extra} · {state}", f"{al['name']}, {month:%B %Y}:")
     t.head()
 
@@ -387,6 +389,7 @@ def invoice_pdf(inv: dict, brand: Brand | None = None) -> bytes:
                 any_over = any_over or over > 0
                 extra = next((x["seconds"] for x in al["carry"]["by_week"] if x["monday"] == w["monday"]), 0)
                 bits.append(f"{al['name']} {_hm(w['worked_s'])} of {_hm(w['max_s'])} max"
+                            + (f", {_hm(w['handover_s'])} of it unused last month" if w.get("handover_s") else "")
                             + (f" · {_hm(over)} over" if over > 0 else "")
                             + (f" · +{_hm(extra)} carried over" if extra else ""))
             t.row([f"Week of {monday:%a %d %b} total", "", "", _hm(week_s), f"{week_s / 3600:.2f} h"],

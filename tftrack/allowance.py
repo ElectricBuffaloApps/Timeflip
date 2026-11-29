@@ -3,7 +3,7 @@ limit). A client can have several task allowances, or one for the whole client, 
 
 Each month's maximum is the weekly hours shared across its working days (weekdays that aren't England and Wales
 bank holidays), so a week split across two months is shared by its weekdays, rounded down to the client's
-rounding block. You choose what to charge on the timesheet itself: tick "Roll over" on an entry to charge it in the
+rounding block. What the earlier month leaves unused in a shared week is handed on to the later month. You choose what to charge on the timesheet itself: tick "Roll over" on an entry to charge it in the
 next month instead. Rolled entries appear in that month's "Brought forward" section, where they can be rolled on
 again. This module works out the month's maximum and what's being charged, for the timesheet and the dashboard,
 and the month-by-month ledger of carried hours.
@@ -202,9 +202,15 @@ def _earliest(store, allowances: list[dict]) -> str:
 
 
 def _month_infos(allowances: list[dict], added: list[dict], c: dict, inv: dict, holidays: set[date],
-                 balances: list[int]) -> list[dict]:
+                 balances: list[int], handover: list[int] | None = None) -> list[dict]:
     """Each allowance's figures for the invoice's month. `balances` is the carried-over balance going into the
-    month for each allowance, and is moved on to the balance going out of it."""
+    month for each allowance, and is moved on to the balance going out of it.
+
+    `handover` does the same for a week that two months share. The week's hours go to each month by its working
+    days, so a month that only has the week's Sunday would get none of them, however little the month before
+    used. What the earlier month left unused in that week is handed on: it's added to the later month's first
+    week and to its maximum, and the list is moved on to what this month leaves for the next."""
+    handover = handover if handover is not None else [0] * len(allowances)
     block = int(c.get("block_minutes") or 0) * 60 if c.get("rounding", "none") != "none" else 0
     whole = (lambda v: v - v % block) if block else (lambda v: v)   # keep charged days in whole blocks
     start, end = date.fromisoformat(inv["start"]), date.fromisoformat(inv["end"])
@@ -223,11 +229,15 @@ def _month_infos(allowances: list[dict], added: list[dict], c: dict, inv: dict, 
             w["to"] = d.isoformat()
             w["working_days"] += d.weekday() < 5 and d not in holidays
             w["worked_s"] += worked.get(d.isoformat(), 0)
-        for w in weeks.values():
-            w["max_s"] = whole(round(per_day * w["working_days"]))
+        first, last = min(weeks), max(weeks)
+        brought = handover[i] if first < start else 0   # the first week began in the month before
+        for monday, w in weeks.items():
+            w["max_s"] = whole(round(per_day * w["working_days"])) + (brought if monday == first else 0)
+            w["handover_s"] = brought if monday == first else 0
             w["spare_s"] = max(0, w["max_s"] - w["worked_s"])
         info = {"name": a["name"], "scope": a["scope"], "key": key(a), "client": inv["client"], "month": inv["month"],
-                "start": a["start"], "working_days": days_n, "max_s": whole(round(per_day * days_n)),
+                "start": a["start"], "working_days": days_n, "max_s": whole(round(per_day * days_n)) + brought,
+                "handover_s": brought,
                 "worked_s": sum(worked.values()), "rolling_s": rolled[i], "weeks": [weeks[k] for k in sorted(weeks)]}
         # The balance: rolled-over entries and the hours brought in at the start build it; the buttons on each
         # timesheet add some of it to that month's invoice. Added hours fill the weeks with spare room first.
@@ -244,6 +254,10 @@ def _month_infos(allowances: list[dict], added: list[dict], c: dict, inv: dict, 
                          "by_week": by_week, "unplaced_s": left, "opening_s": opening,
                          "spare_s": sum(w["spare_s"] for w in info["weeks"]), "rolling_s": rolled[i]}
         info["charging_s"] = info["worked_s"] + added_now
+        # What the last week has left, if it runs on into next month: carried hours placed in it count as used.
+        end_week = weeks[last]
+        placed = next((x["seconds"] for x in by_week if x["monday"] == end_week["monday"]), 0)
+        handover[i] = max(0, end_week["spare_s"] - placed) if last + timedelta(days=6) > end else 0
         balances[i] = available - added_now + rolled[i]
         infos.append(info)
     return infos
@@ -266,10 +280,11 @@ def for_invoice(store, conf: dict, inv: dict, holidays: set[date]) -> list[dict]
     c = _client_conf(conf, inv["client"])
     added = _added(store, inv["client"], allowances)
     balances, m = [0] * len(allowances), _earliest(store, allowances)
+    handover = [0] * len(allowances)
     while m < inv["month"]:   # walk the earlier months to find the balance carried into this one
-        _month_infos(allowances, added, c, _month_invoice(store, inv["client"], c, m), holidays, balances)
+        _month_infos(allowances, added, c, _month_invoice(store, inv["client"], c, m), holidays, balances, handover)
         m = next_month(m)
-    return _month_infos(allowances, added, c, inv, holidays, balances)
+    return _month_infos(allowances, added, c, inv, holidays, balances, handover)
 
 
 def apply(inv: dict, infos: list[dict]) -> dict:
@@ -321,9 +336,10 @@ def ledger(store, conf: dict, today: date, holidays: set[date]) -> list[dict]:
         books = [{"client": client, "name": a["name"], "scope": a["scope"], "start": a["start"],
                   "hours_per_week": a["hours_per_week"], "rate": c.get("rate"), "rows": []} for a in allowances]
         balances, m = [0] * len(allowances), _earliest(store, allowances)
+        handover = [0] * len(allowances)
         while m <= f"{today:%Y-%m}":
             for book, info in zip(books, _month_infos(allowances, added, c, _month_invoice(store, client, c, m),
-                                                      holidays, balances)):
+                                                      holidays, balances, handover)):
                 k = info["carry"]
                 row = {"month": m, "max_s": info["max_s"], "worked_s": info["worked_s"] + info["rolling_s"],
                        "rolled_s": info["rolling_s"], "added_s": k["added_s"], "opening_s": k["opening_s"],

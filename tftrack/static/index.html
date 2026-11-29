@@ -919,6 +919,7 @@ table.edit select.name { min-width: 150px; max-width: 100%; }
       <p class="note">Hours. Leave a box empty for no limit.</p>
       <p class="note"><b>Bill as allowance</b> caps what you charge each month and lets you carry the rest forward. Tick it on a weekly limit.</p>
       <p class="note"><b>The month's maximum</b> is the weekly hours ÷ 5 × that month's working days, rounded down to the client's rounding. So 6h a week in a month with 21 working days is 25h 12m, or 25h with 15-minute rounding.</p>
+      <p class="note"><b>A week shared by two months</b> is split by its working days. What the first month leaves unused in that week is added to the next month's maximum, so a Saturday or Sunday at the start of a month can still use it.</p>
       <p class="note"><b>Task or client:</b> an allowance on a task covers that task only, and a client can have several, each with its own balance. An allowance on a client covers all its work. One client can't have both kinds.</p>
       <p class="note"><b>Going over:</b> the timesheet shows the maximum and whether you're over it. Nothing is carried by itself. Tick <b>Roll over</b> beside an entry to leave it off this month's invoice and add its hours to the carried-over balance.</p>
       <p class="note"><b>Charging carried hours:</b> on a later timesheet, the buttons in the carried-over box add them to that invoice. What you don't add stays in the balance. <a href="/carried" target="_blank">Carried hours ledger →</a></p>
@@ -2690,7 +2691,7 @@ async function loadAllowances() {
     return meterRow(`${m.scope === "task" ? m.name : m.client + " (all work)"} · ${monthName(m.month, 0)}`, `${hm(used)} / ${hm(m.max_s)}`, pct,
                     over ? "critical" : pct >= 80 ? "warning" : "plain",
                     over ? `${hm(used - m.max_s)} over: roll some over on the timesheet` : `${hm(m.max_s - used)} left`,
-                    `${m.working_days} working days${brought}${rolling}`);
+                    `${m.working_days} working days${m.handover_s ? ` + ${hm(m.handover_s)} unused last month` : ""}${brought}${rolling}`);
   }));
 }
 

@@ -1,5 +1,13 @@
 [
   {
+    "version": 65,
+    "changes": [
+      "Monthly allowances: a week shared by two months no longer shows a weekend at the start of a month as over the max when the week still had hours left. What the earlier month left unused in that week is now added to the later month's first week and to its monthly maximum. Example: 6h a week, 1h 45m charged in the last days of October, so Sunday 1 November has 4h 15m to use, not 0h.",
+      "Hours already charged in that week, or added to it from carried hours, are taken off first, so nothing can be used twice.",
+      "The timesheet, its PDF and the Dashboard say when a maximum includes hours unused last month. Months this changes show a higher maximum than before; invoices already made are not altered."
+    ]
+  },
+  {
     "version": 64,
     "changes": [
       "Settings → Limits explains Bill as allowance more clearly: what the monthly maximum is (with an example), the difference between an allowance on a task and on a client, what Roll over does, and how to charge carried hours later. Nothing about how it works has changed."
