@@ -1,5 +1,11 @@
 [
   {
+    "version": 64,
+    "changes": [
+      "Settings → Limits explains Bill as allowance more clearly: what the monthly maximum is (with an example), the difference between an allowance on a task and on a client, what Roll over does, and how to charge carried hours later. Nothing about how it works has changed."
+    ]
+  },
+  {
     "version": 63,
     "changes": [
       "The protection for saved settings now covers the rest of Settings: Dashboard cards, Limits, How each client is invoiced, and Targets. If any of them was changed on another device or in another tab after this page loaded it, Save is refused with a message, instead of putting the old settings back. Reload and make the change again.",
