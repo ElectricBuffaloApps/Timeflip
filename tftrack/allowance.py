@@ -17,7 +17,7 @@ import urllib.request
 from datetime import date, timedelta
 
 from . import config as cfg
-from .reports import days_between, round_seconds
+from .reports import days_between, rate_on, round_seconds
 
 HOLIDAYS_URL = "https://www.gov.uk/bank-holidays.json"
 REGION = "england-and-wales"
@@ -334,7 +334,7 @@ def ledger(store, conf: dict, today: date, holidays: set[date]) -> list[dict]:
         added = _added(store, client, allowances)
         invoiced = store.invoiced(client)
         books = [{"client": client, "name": a["name"], "scope": a["scope"], "start": a["start"],
-                  "hours_per_week": a["hours_per_week"], "rate": c.get("rate"), "rows": []} for a in allowances]
+                  "hours_per_week": a["hours_per_week"], "rate": rate_on(c, today), "rows": []} for a in allowances]
         balances, m = [0] * len(allowances), _earliest(store, allowances)
         handover = [0] * len(allowances)
         while m <= f"{today:%Y-%m}":
