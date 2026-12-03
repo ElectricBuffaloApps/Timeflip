@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 
 from .limits import WEEKDAYS
-from .reports import NO_CLIENT, round_seconds, timesheet_rows
+from .reports import NO_CLIENT, has_rate, rate_on, round_seconds, timesheet_rows
 
 DAYS, WEEKS, MONTHS = 28, 12, 12
 MAX_AREAS = 8
@@ -87,7 +87,7 @@ def bank_rules(conf: dict, store, client: str) -> dict:
     area = next((a for a in conf.get("areas") or [] if a["client"].lower() == client.lower()), None)
     c = _client_conf(conf, client)
     limit = allotted_hours(conf, store, client)
-    unbilled = not c or c.get("notional") or c.get("billing") == "monthly" or not c.get("rate")
+    unbilled = not c or c.get("notional") or c.get("billing") == "monthly" or not has_rate(c)
     holds = not unbilled and c.get("billing") in ("day", "week")
     why = None
     if area is None:
@@ -218,7 +218,7 @@ def weekly_record(store, conf: dict, client: str, today: date) -> dict:
     done = [w for w in weeks if w["finished"]]
     total = lambda k: sum(w[k] for w in done)
     return {"client": client, "start": rules["start"].isoformat(), "limit_s": limit, "weeks": weeks,
-            "holds_back": rules["holds_back"], "rate": c.get("rate") if not c.get("notional") else None,
+            "holds_back": rules["holds_back"], "rate": rate_on(c, today) if not c.get("notional") else None,
             "finished": len(done), "worked_s": total("worked_s"), "over_s": total("over_s"), "under_s": total("under_s"),
             "agreed_s": total("agreed_s"), "from_bank_s": total("from_bank_s"),
             "weeks_over": sum(1 for w in done if w["over_s"] or w["agreed_s"]),
@@ -395,7 +395,7 @@ def detail(store, conf: dict, client: str, today: date, carried_s: int = 0, holi
         totals[r["task"]] = totals.get(r["task"], 0) + r["seconds"]
     tasks = [{"id": t["id"], "name": t["name"]} for t in store.tasks() if (t["tag"] or "").lower() == match.lower()]
     tasks.sort(key=lambda t: (-totals.get(t["name"], 0), t["name"].lower()))
-    rate = next((c.get("rate") for n, c in (conf.get("clients") or {}).items() if n.lower() == match.lower()), None)
+    rate = rate_on(_client_conf(conf, match), today)   # what banked time is worth: it's charged later, at today's rate
     banked = bank(store, conf, match, today)
     rules = bank_rules(conf, store, match)
     return {

@@ -19,7 +19,7 @@ from . import allowance, areas, billing, collect, insights, logo, mailer, merge,
 from .store import MANUAL_ID_OFFSET
 from .limits import WEEKDAYS, parse_limits
 from .reports import (pence, week_commencing, BILLING_STYLES, ROUNDING_MODES, build_report, day_weeks, invoice, invoice_lines, money_summary, month_summary, targets_summary,
-                      timesheet_csv, timesheet_rows)
+                      timesheet_csv, timesheet_rows, has_rate, rate_on, rate_periods, rate_text)
 
 STATIC = Path(__file__).parent / "static"
 # One writer at a time: syncs and config saves must not interleave.
@@ -313,13 +313,27 @@ for (const b of document.querySelectorAll("button.weekagreed")) {
     catch (e) { alert(e.message); }
   });
 }
+// How many banked hours to add: filled in with the most there's room for, which can be changed to less.
+// The hours as a number, or null if cancelled or not a sensible figure (after saying why).
+const askHours = (question, most) => {
+  const max = +(most / 3600).toFixed(2);
+  const said = prompt(`${question}\n\nUp to ${max} hours. Whatever you don't add stays in the bank.`, String(max));
+  if (said === null) return null;
+  const hours = Number(String(said).replace(",", ".").trim());
+  if (!(hours > 0)) { alert("Enter a number of hours, like 1 or 1.5."); return null; }
+  if (hours > max + 0.001) { alert(`Enter ${max} hours or fewer.`); return null; }
+  return hours;
+};
 for (const b of document.querySelectorAll("button.weekfill")) {
   b.addEventListener("click", async () => {
     const box = document.querySelector(".bankbox[data-client]");
+    const hours = askHours(`Week of ${b.dataset.label}: how many hours to add from the bank (${b.dataset.why})?`,
+                           Number(b.dataset.seconds));
+    if (hours === null) return;
     for (const x of document.querySelectorAll("button.weekfill")) x.disabled = true;
     try {
       await post("/api/lieu/use", {client: box.dataset.client, task_id: Number($f("bankTask").value), mode: "day",
-                                   date: b.dataset.date, hours: Number(b.dataset.seconds) / 3600});
+                                   date: b.dataset.date, hours});
       comeBackTo("week-" + b.dataset.week);
     } catch (e) { alert(e.message); for (const x of document.querySelectorAll("button.weekfill")) x.disabled = false; }
   });
@@ -352,11 +366,18 @@ if (xDlg) {
     xAuto = stem ? stem + (dayText() ? ", " + dayText() : "") : "";
     $f("xDesc").value = xAuto;
   };
+  const rateOn = (day) => {   // the client's hourly rate on a day, taking any later rates into account
+    let rate = xDlg.dataset.rate;
+    for (const [from, r] of JSON.parse(xDlg.dataset.rates || "[]")) if (day && from <= day) rate = String(r);
+    return rate;
+  };
+  let xPriceAuto = null;   // the rate we filled in: follows the day while it's left as it is
   const xFill = (kind) => {   // the usual wording and price for this kind of extra
     $f("xKind").value = kind; xKind();
     xAuto = $f("xDesc").value = ""; xWord();
     $f("xQty").value = ""; $f("xErr").textContent = "";
-    $f("xPrice").value = kind === "time" ? xDlg.dataset.rate : kind === "mileage" ? "0.55" : "";
+    $f("xPrice").value = kind === "time" ? rateOn($f("xDay").value) : kind === "mileage" ? "0.55" : "";
+    xPriceAuto = kind === "time" ? $f("xPrice").value : null;
   };
   let xEditing = null;   // the extra being changed, or null when adding a new one
   const xMode = (extra) => {
@@ -365,7 +386,7 @@ if (xDlg) {
     $f("xSave").textContent = extra ? "Save changes" : "Add to invoice";
   };
   const xEdit = (extra) => {
-    xMode(extra);
+    xMode(extra); xPriceAuto = null;
     $f("xKind").value = extra.kind; xKind();
     $f("xDay").value = extra.day || ""; $f("xDay").required = !!extra.day;   // one added without a day can stay without
     $f("xDesc").value = extra.description;
@@ -388,7 +409,11 @@ if (xDlg) {
     xDlg.showModal(); $f("xDay").focus();
   };
   $f("xKind").addEventListener("change", () => { if (xEditing) xKind(); else xFill($f("xKind").value); });
-  $f("xDay").addEventListener("change", xWord);
+  $f("xDay").addEventListener("change", () => {
+    xWord();
+    if (xPriceAuto !== null && $f("xKind").value === "time" && $f("xPrice").value === xPriceAuto)
+      $f("xPrice").value = xPriceAuto = rateOn($f("xDay").value);
+  });
   for (const b of document.querySelectorAll("button.weekextra")) b.addEventListener("click", () => xOpen(b.dataset.kind, b.dataset.week, b.dataset.label));
   $f("xCancel").addEventListener("click", () => xDlg.close());
   $f("extraForm").addEventListener("submit", async (ev) => {
@@ -428,8 +453,18 @@ if (bankBox) {
   });
   const fill = $f("bankFill");
   if (fill) fill.addEventListener("click", async () => {
+    const hours = askHours("How many hours in all to add from the bank? They go to the short weeks, earliest first.",
+                           Number(fill.dataset.seconds));
+    if (hours === null) return;
+    let left = Math.round(hours * 3600);
+    const plan = [];   // the earliest short weeks first, until the hours chosen run out
+    for (const p of JSON.parse(fill.dataset.plan)) {
+      const take = Math.min(p.seconds, left);
+      if (take > 0) plan.push({date: p.date, seconds: take});
+      left -= take;
+    }
     fill.disabled = true;
-    try { for (const p of JSON.parse(fill.dataset.plan)) await useBank(p.date, p.seconds / 3600, "day"); location.reload(); }
+    try { for (const p of plan) await useBank(p.date, p.seconds / 3600, "day"); location.reload(); }
     catch (e) { fail(e); setTimeout(() => location.reload(), 2500); }
   });
 }
@@ -730,9 +765,9 @@ def invoice_page(inv: dict) -> str:
         take -= take % 900   # whole quarter hours
         if take > 0:
             full = "to the weekly hours" if take == gap else "all that's banked"
-            out += (f'<button class="weekfill" data-week="{monday.isoformat()}" '
+            out += (f'<button class="weekfill" data-week="{monday.isoformat()}" data-label="{week}" data-why="{full}" '
                     f'data-date="{first_day.get(monday.isoformat(), monday.isoformat())}" data-seconds="{take}">'
-                    f'+ {_hm(take)} from the bank</button><span class="why">{full} · {_hm(banked)} banked</span>')
+                    f'+ Up to {_hm(take)} from the bank</button><span class="why">{full} · {_hm(banked)} banked</span>')
         got, over = agreed.get(monday.isoformat(), 0), over_by_week.get(monday.isoformat(), 0)
         if got or over:   # the week went over: the client may have agreed to pay for some or all of the extra
             label = (f"{_hm(got)} extra agreed and charged · change" if got else f"Charge extra hours ({_hm(over)} over)")
@@ -832,10 +867,12 @@ def invoice_page(inv: dict) -> str:
         state = ("Invoice", "Sent", (bill["number"] + " · " if bill else "") + "awaiting payment", "ok")
     else:
         state = ("Invoice", "Not invoiced", "", "todo")
+    rates = {"rate": rate, "rate_changes": inv.get("rate_changes")}
+    words = rate_text(rates, date.fromisoformat(inv["start"]), date.fromisoformat(inv["end"]))
     stats = [("Hours charged", _hm(inv["total_billed_s"]), f'{inv["total_billed_s"] / 3600:.2f} h', ""),
-             ("Amount", f"£{amount:,.2f}" if rate else "–",
-              (f"at £{rate:,.2f} an hour" + (f", with {len(extras)} extra{'s' * (len(extras) != 1)}" if extras else ""))
-              if rate else "no hourly rate set", "")]
+             ("Amount", f"£{amount:,.2f}" if words else "–",
+              (f"at {words}" + (f", with {len(extras)} extra{'s' * (len(extras) != 1)}" if extras else ""))
+              if words else "no hourly rate set", "")]
     if inv["style"] == "day":
         stats.append(("Days worked", str(inv["days_worked"]), "", ""))
     stats.append(state)
@@ -939,11 +976,12 @@ def _extras_box(inv: dict) -> str:
            '<button class="weekextra" data-kind="mileage" data-week="" data-label="">+ Mileage</button>'
            '<button class="weekextra" data-kind="expense" data-week="" data-label="">+ Expense</button></p>')
     rate = inv.get("rate")
+    later = html.escape(json.dumps([[x["from"], x["rate"]] for x in inv.get("rate_changes") or []]))
     return f"""<h2 id="extras">Extras on this invoice</h2>
 <p>Hours you agreed on top of the tracked time, mileage and expenses. They're charged in full on this month's invoice,
 after the time, and don't count towards the weekly hours.</p>{body}{add}
 <dialog id="extraDialog" data-client="{esc(inv["client"])}" data-month="{inv["month"]}" data-rate="{rate if rate else ""}"
- data-start="{inv["start"]}" data-end="{inv["end"]}">
+ data-rates="{later}" data-start="{inv["start"]}" data-end="{inv["end"]}">
 <form method="dialog" id="extraForm"><h2 id="xTitle" style="margin-top:0">Add to the invoice</h2>
 <label>What<br><select id="xKind"><option value="time">Agreed extra hours</option><option value="mileage">Mileage</option>
 <option value="expense">Expense</option></select></label>
@@ -1036,15 +1074,16 @@ def _bank_box(inv: dict) -> str:
             plan.append({"date": w["first"], "seconds": take})
             fill -= take
     total = sum(p["seconds"] for p in plan)
-    fill_btn = (f'<button class="primary" id="bankFill" data-plan="{esc(json.dumps(plan))}">Fill short weeks ({_hm(total)})</button>'
-                if total else "")
+    fill_btn = (f'<button class="primary" id="bankFill" data-plan="{esc(json.dumps(plan))}" data-seconds="{total}">'
+                f'Fill short weeks (up to {_hm(total)})</button>' if total else "")
     week_opts = "".join(
         f'<option value="{w["first"]}">Week of {date.fromisoformat(w["monday"]):%a %d %b} · ' + _week_charged(w)
         + f'{" · " + _hm(w["spare_s"]) + " short" if w["spare_s"] else "" if w["finished"] else " · not finished yet"}</option>'
         for w in b["weeks"])
     task_opts = "".join(f'<option value="{t["id"]}">{esc(t["name"])}</option>' for t in b["tasks"])
     limit = (f' Finished weeks under {_hm(b["limit_seconds"])} are short, including any with nothing recorded: '
-             f'<b>Fill short weeks</b> tops them up, earliest first.' if b["limit_seconds"] and total else "")
+             f'<b>Fill short weeks</b> tops them up, earliest first: it asks how many hours, so you can add less.'
+             if b["limit_seconds"] and total else "")
     return f"""<div class="carrybox bankbox" data-client="{client}" data-max="{b["seconds"]}">{head}
 <div class="carrybtns">{fill_btn}</div>
 <div class="bankform">
@@ -1167,6 +1206,8 @@ def _lines_panel(inv: dict) -> str:
     """Copy-ready invoice lines for pasting into Revolut Business (or any invoicing app). Not printed."""
     esc = html.escape
     rate = inv.get("rate")
+    rates = {"rate": rate, "rate_changes": inv.get("rate_changes")}
+    priced = has_rate(rates)
     smooth = bool(inv.get("smooth")) and inv["style"] == "week"
     lines = invoice_lines(inv, rate, smooth)
     full = lambda l: l["description"] + (f", {l['detail']}" if l.get("detail") else "")   # with its date or week
@@ -1181,13 +1222,13 @@ def _lines_panel(inv: dict) -> str:
         f"<tr><td>{esc(full(l))} {btn('Copy', full(l))}</td>"
         f"<td class=n>{l['hours']:.2f} {btn('Copy', format(l['hours'], '.2f'))}"
         + (f'<br><span class="tag">real {real.get(full(l), 0):.2f}</span>' if smooth else "") + "</td>"
-        f"<td class=n>{'£' + format(rate, '.2f') if rate else '–'}</td>"
+        f"<td class=n>{'£' + format(l['rate'], '.2f') if l['rate'] else '–'}</td>"
         f"<td class=n>{'£' + format(l['amount'], '.2f') if l['amount'] is not None else '–'}</td></tr>"
         for l in lines
     )
     total_hours = sum(l["hours"] for l in lines)
     total_amount = sum(l["amount"] or 0 for l in lines)
-    all_text = "\n".join(f"{full(l)}\t{l['hours']:.2f}" + (f"\t{rate:.2f}" if rate else "") for l in lines)
+    all_text = "\n".join(f"{full(l)}\t{l['hours']:.2f}" + (f"\t{l['rate']:.2f}" if l["rate"] else "") for l in lines)
     for x in billing.extra_lines(inv.get("extras") or []):   # agreed hours, mileage, expenses: after the time
         qty = f"{x['hours']:g}"
         rows += (f"<tr><td>{esc(x['description'])} {btn('Copy', x['description'])}</td>"
@@ -1195,8 +1236,13 @@ def _lines_panel(inv: dict) -> str:
                  f"<td class=n>£{x['rate']:.2f}</td><td class=n>£{x['amount']:.2f}</td></tr>")
         total_amount += x["amount"]
         all_text += f"\n{x['description']}\t{qty}\t{x['rate']:.2f}"
-    rate_note = ("" if rate else
+    rate_note = ("" if priced else
                  ' Add an hourly rate for this client in <b>Settings → How each client is invoiced</b> to see amounts.')
+    start, end = date.fromisoformat(inv["start"]), date.fromisoformat(inv["end"])
+    if len(rate_periods(rates, start, end)) > 1:
+        rate_note += (f" The rate changes in this timesheet ({esc(rate_text(rates, start, end))}), so each day is "
+                      "charged at the rate on that day" + (", and the week it changes in has a line for each rate."
+                                                           if inv["style"] == "week" else "."))
     smooth_box = ""
     if inv["style"] == "week":
         smooth_box = (f'<p><label class="ex smooth"><input type="checkbox" data-smooth="{esc(inv["client"])}"'
@@ -1205,7 +1251,7 @@ def _lines_panel(inv: dict) -> str:
                          "won't match the week totals on the timesheet" if smooth else
                          "spread the month's total evenly over its weeks (same total)") + '</span></p>')
     made = inv.get("bill")
-    shown = f"£{total_amount:,.2f}" if rate else f"{total_hours:.2f} h"
+    shown = f"£{total_amount:,.2f}" if priced else f"{total_hours:.2f} h"
     return f"""<details class="lines bar-block"{"" if made else " open"}>
 <summary><h2>Invoice lines</h2><span class="tag">{f"on invoice {esc(made['number'])}" if made else "what the invoice will say"}</span>
 <span class="tot">{shown}</span></summary>
@@ -1498,10 +1544,14 @@ class Handler(BaseHTTPRequestHandler):
                 elif self.path == "/api/clients":
                     conf = cfg.load_config()
                     _fresh(body, _revs(conf, service.open_store())["clients"], "How each client is invoiced")
-                    conf["clients"] = {
-                        str(name).strip(): _clean_client(c) for name, c in (body.get("clients") or {}).items()
-                        if str(name).strip()
-                    }
+                    was = conf.get("clients") or {}
+                    conf["clients"] = {}
+                    for name, c in (body.get("clients") or {}).items():
+                        if not str(name).strip():
+                            continue
+                        if "rate_changes" not in c:   # a page from before rates could change keeps the saved ones
+                            c = {**c, "rate_changes": _client_settings({"clients": was}, str(name)).get("rate_changes")}
+                        conf["clients"][str(name).strip()] = _clean_client(c)
                     cfg.save_config(conf)
                 elif self.path == "/api/income":
                     client = str(body.get("client") or "").strip()
@@ -1896,8 +1946,37 @@ def _clean_client(raw: dict) -> dict:
     rate = None if rate in (None, "") else float(rate)
     if rate is not None and rate < 0:
         raise ValueError("Hourly rate can't be negative.")
-    return {"billing": billing, "rounding": rounding, "block_minutes": block, "rate": rate,
-            "notional": bool(raw.get("notional"))}
+    out = {"billing": billing, "rounding": rounding, "block_minutes": block, "rate": rate,
+           "notional": bool(raw.get("notional"))}
+    changes = _clean_rate_changes(raw.get("rate_changes"))
+    if changes:
+        out["rate_changes"] = changes
+    return out
+
+
+def _clean_rate_changes(raw) -> list[dict]:
+    """New hourly rates and the days they start, earliest first: [{"from": "YYYY-MM-DD", "rate": 45.0}].
+    Empty rows are dropped."""
+    out = []
+    for x in raw or []:
+        day, rate = str(x.get("from") or "").strip(), x.get("rate")
+        if not day and rate in (None, ""):
+            continue
+        try:
+            day = date.fromisoformat(day).isoformat()
+        except ValueError:
+            raise ValueError("Give each new hourly rate the date it starts from.")
+        shown = f"{date.fromisoformat(day):%d/%m/%Y}"
+        try:
+            rate = float(rate)
+        except (TypeError, ValueError):
+            raise ValueError(f"Enter the new hourly rate from {shown}.")
+        if rate < 0:
+            raise ValueError("Hourly rate can't be negative.")
+        if any(o["from"] == day for o in out):
+            raise ValueError(f"Two new rates start on {shown}. Keep one.")
+        out.append({"from": day, "rate": rate})
+    return sorted(out, key=lambda o: o["from"])
 
 
 def _client_settings(conf: dict, client: str) -> dict:
@@ -1942,6 +2021,7 @@ def _invoice(q: dict) -> dict:
             al[0]["banked_s"] = inv["banked_s"]
             al[0]["charging_s"] -= min(inv["banked_s"], al[0]["charging_s"])
     inv["rate"] = c.get("rate")
+    inv["rate_changes"] = c.get("rate_changes") or []   # later rates: each day is charged at the rate on it
     inv["smooth"] = client.lower() in [s.lower() for s in cfg.load_config().get("smooth_weeks", [])]
     inv["invoiced"] = service.open_store().invoiced(client).get(inv["month"])
     inv["paid"] = service.open_store().paid(client).get(inv["month"])
@@ -1954,17 +2034,23 @@ def _invoice(q: dict) -> dict:
 def _month_due(store, conf: dict, client: str, month: str) -> tuple[int, float | None, dict | None]:
     """What a client's invoice for a month comes to: (seconds, amount, invoice data for by-day/by-week clients)."""
     c = _client_settings(conf, client)
-    rate = c.get("rate")
+    priced = has_rate(c)
     if c.get("billing") in ("day", "week"):
         inv = _invoice({"client": client, "month": month})
-        lines = invoice_lines(inv, rate, bool(inv.get("smooth")))   # what you'd actually copy into the invoice
+        lines = invoice_lines(inv, c.get("rate"), bool(inv.get("smooth")))   # what you'd actually copy into the invoice
         return inv["total_billed_s"], (round(sum(l["amount"] or 0 for l in lines) + _extras_total(store, client, month), 2)
-                                       if rate else None), inv
+                                       if priced else None), inv
     y, m = (int(x) for x in month.split("-"))
     first = date(y, m, 1)
     last = date(y + (m == 12), m % 12 + 1, 1) - timedelta(days=1)
-    secs = sum(r["seconds"] for r in timesheet_rows(store, first, last, client) if not r["excluded"])
-    return secs, (round(secs / 3600 * rate + _extras_total(store, client, month), 2) if rate else None), None
+    by_rate: dict[float, int] = {}   # time at each rate, each day at the rate in force on it
+    for r in timesheet_rows(store, first, last, client):
+        if not r["excluded"]:
+            rate = float(rate_on(c, r["date"]) or 0)
+            by_rate[rate] = by_rate.get(rate, 0) + r["seconds"]
+    secs = sum(by_rate.values())
+    return secs, (round(sum(sec / 3600 * rate for rate, sec in by_rate.items()) + _extras_total(store, client, month), 2)
+                  if priced else None), None
 
 
 def _extras_total(store, client: str, month: str) -> float:
@@ -1995,7 +2081,8 @@ def outstanding(today: date) -> dict:
         c = _client_settings(conf, client)
         if c.get("notional") or c.get("billing") == "monthly":
             continue   # own-business and monthly-income clients aren't invoiced by the hour
-        rate = c.get("rate")
+        priced = has_rate(c)
+        rate = rate_on(c, today)   # carried-over time is charged later, so it's valued at today's rate
         marked = store.invoiced(client)
         start = min(marked) if marked else _month_before(month)
         months, carried = [], 0
@@ -2008,12 +2095,12 @@ def outstanding(today: date) -> dict:
         if not months and not carried:
             continue
         due = sum(x["seconds"] for x in months)
-        out.append({"client": client, "rate": rate, "months": months, "due_s": due,
-                    "due_value": round(sum(x["value"] or 0 for x in months), 2) if rate else None,
+        out.append({"client": client, "rate": rate, "priced": priced, "months": months, "due_s": due,
+                    "due_value": round(sum(x["value"] or 0 for x in months), 2) if priced else None,
                     "carried_s": carried, "carried_value": round(carried / 3600 * rate, 2) if rate else None})
     total = lambda key: round(sum(c[key] or 0 for c in out), 2)
     return {"month": month, "clients": out, "due_value": total("due_value"), "carried_value": total("carried_value"),
-            "missing_rate": [c["client"] for c in out if not c["rate"]]}
+            "missing_rate": [c["client"] for c in out if not c["priced"]]}
 
 
 def _carried(client: str, today: date) -> int:
@@ -2055,19 +2142,23 @@ def _bill_lines(store, conf: dict, client: str, month: str) -> tuple[list[dict],
     c = _client_settings(conf, client)
     if c.get("notional") or c.get("billing") == "monthly":
         raise ValueError(f"{client} isn't invoiced by the hour.")
-    rate = c.get("rate")
     if c.get("billing") in ("day", "week"):
         inv = _invoice({"client": client, "month": month})
-        return invoice_lines(inv, rate, bool(inv.get("smooth"))), inv["total_billed_s"]
+        return invoice_lines(inv, c.get("rate"), bool(inv.get("smooth"))), inv["total_billed_s"]
     first, last = _month_dates(month)
-    by_task: dict[str, int] = {}
+    periods = rate_periods(c, first, last)   # a line per task, and per rate if the rate changes in the month
+    by_task: dict[tuple[str, int], int] = {}
     for r in timesheet_rows(store, first, last, client):
         if not r["excluded"]:
-            by_task[r["task"]] = by_task.get(r["task"], 0) + r["seconds"]
+            k = next(n for n, (a, b, _) in enumerate(periods) if a.isoformat() <= r["date"] <= b.isoformat())
+            by_task[(r["task"], k)] = by_task.get((r["task"], k), 0) + r["seconds"]
     lines = []
-    for task, secs in sorted(by_task.items(), key=lambda kv: kv[0].lower()):
+    for (task, k), secs in sorted(by_task.items(), key=lambda kv: (kv[0][0].lower(), kv[0][1])):
+        a, b, rate = periods[k]
         hours = round(secs / 3600, 2)
-        lines.append({"description": f"{client} – {task}", "detail": billing.month_title(month), "hours": hours,
+        detail = (billing.month_title(month) if len(periods) == 1 else
+                  f"{a.day} {a:%B %Y}" if a == b else f"{a.day} to {b.day} {b:%B %Y}")
+        lines.append({"description": f"{client} – {task}", "detail": detail, "hours": hours,
                       "rate": rate, "amount": pence(hours * rate) if rate else None})
     return lines, sum(by_task.values())
 
@@ -2134,7 +2225,7 @@ def bills_overview(today: date) -> dict:
     for c in outstanding(today)["clients"]:
         for mo in c["months"]:
             if not mo["current"]:
-                need = billing.missing(conf, c["client"]) + ([] if c["rate"] else [f"an hourly rate for {c['client']}"])
+                need = billing.missing(conf, c["client"]) + ([] if c["priced"] else [f"an hourly rate for {c['client']}"])
                 ready.append({"client": c["client"], "month": mo["month"], "label": billing.month_title(mo["month"]),
                               "business": billing.business_for(conf, c["client"])["name"],
                               "seconds": mo["seconds"], "value": mo["value"], "missing": need})

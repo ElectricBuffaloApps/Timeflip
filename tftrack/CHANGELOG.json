@@ -1,5 +1,15 @@
 [
   {
+    "version": 66,
+    "changes": [
+      "Hourly rates can now change from a date. In Settings → How each client is invoiced, press '+ New rate from a date' under a client's rate, then enter the day it starts and the new rate. Keep the old rate in the box above it.",
+      "Each day's time is charged at the rate in force that day, so a rise in the middle of a month is charged correctly. On a client invoiced by the week, the week the rate changes in gets a line for each rate, such as 'W/C 11th Jan 2027, Mon to Wed' and 'Thu to Sun'. With 'Even out the weeks' ticked, each rate's hours are spread over its own days, so every hour still goes at the right rate.",
+      "Clients invoiced by the hour get a line per task for each rate, such as '1 to 13 January 2027'. Carried-over hours are charged at the rate of the week they're added to. The timesheet's Amount says when the rate changes, and Agreed hours fills in the rate for the day you pick.",
+      "Earnings, Money to collect, Targets and Insights use the right rate for each day. Banked and carried hours not yet charged are valued at today's rate. Invoices already made don't change.",
+      "Adding hours from the bank: the '+ Up to 3h 00m from the bank' button under a week, and 'Fill short weeks', now ask how many hours to add, filled in with the most there's room for. Change it to add less, such as 1 hour instead of 3. The rest stays in the bank."
+    ]
+  },
+  {
     "version": 65,
     "changes": [
       "Monthly allowances: a week shared by two months no longer shows a weekend at the start of a month as over the max when the week still had hours left. What the earlier month left unused in that week is now added to the later month's first week and to its monthly maximum. Example: 6h a week, 1h 45m charged in the last days of October, so Sunday 1 November has 4h 15m to use, not 0h.",

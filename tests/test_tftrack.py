@@ -1804,7 +1804,7 @@ class ShortWeeksTest(unittest.TestCase):
             self.assertEqual((last["monday"], last["charged_s"], last["spare_s"], last["split"], last["first"]),
                              ("2026-10-26", 0, 6 * h, True, "2026-10-26"))            # empty week: the full 6h short
             page = web.invoice_page(web._invoice({"client": "HTB", "month": "2026-10"}))
-            self.assertIn("Fill short weeks (3h 00m)", page)
+            self.assertIn("Fill short weeks (up to 3h 00m)", page)
             self.assertIn("Week of Mon 26 Oct · 0h 00m charged (nothing in November) · 6h 00m short", page)
             nov = {w["monday"]: w for w in web._invoice({"client": "HTB", "month": "2026-11"})["bank"]["weeks"]}
             self.assertEqual((nov["2026-10-26"]["spare_s"], nov["2026-10-26"]["first"]), (6 * h, "2026-11-01"))
@@ -2271,3 +2271,140 @@ class BusinessFieldsTest(unittest.TestCase):
             self.assertEqual(printed, ", ".join(x.strip() for x in text.replace("\n", ",").split(",")))
         self.assertEqual(billing.split_address("1 Road\nHove\nBN3 1AA"),
                          {"addr1": "1 Road", "addr2": "", "town": "Hove", "county": "", "postcode": "BN3 1AA"})
+
+
+class RateChangeTest(unittest.TestCase):
+    """A client's hourly rate can change from a date: time is charged at the rate in force on the day it was done."""
+    RISE = {"rate": 40, "rate_changes": [{"from": "2027-01-14", "rate": 45.0}]}   # from Thursday 14 January 2027
+
+    @staticmethod
+    def at(d, h=9):
+        return datetime(2027, 1, d, h).astimezone().astimezone(UTC).isoformat()
+
+    def test_the_rate_on_a_day_and_saving_new_rates(self):
+        from tftrack import web
+        from tftrack.reports import has_rate, rate_on, rate_periods, rate_text
+        c = self.RISE
+        self.assertEqual((rate_on(c, "2027-01-13"), rate_on(c, date(2027, 1, 14)), rate_on(c, "2027-12-31")), (40, 45.0, 45.0))
+        self.assertEqual(rate_periods(c, date(2027, 1, 1), date(2027, 1, 31)),
+                         [(date(2027, 1, 1), date(2027, 1, 13), 40), (date(2027, 1, 14), date(2027, 1, 31), 45.0)])
+        self.assertEqual(rate_periods(c, date(2027, 2, 1), date(2027, 2, 28)), [(date(2027, 2, 1), date(2027, 2, 28), 45.0)])
+        self.assertEqual(rate_text(c, date(2027, 1, 1), date(2027, 1, 31)), "£40.00 an hour, £45.00 from 14/01/2027")
+        self.assertEqual(rate_text(c, date(2026, 12, 1), date(2026, 12, 31)), "£40.00 an hour")
+        same = {"rate": 40, "rate_changes": [{"from": "2027-01-14", "rate": 40}]}   # a "change" to the same rate
+        self.assertEqual(len(rate_periods(same, date(2027, 1, 1), date(2027, 1, 31))), 1)
+        self.assertTrue(has_rate({"rate": None, "rate_changes": [{"from": "2027-01-14", "rate": 45}]}))
+        self.assertFalse(has_rate({"rate": None}) or has_rate(None))
+        # saving from Settings: tidied, sorted, empty rows dropped, and no key at all when there are none
+        saved = web._clean_client({"billing": "day", "rate": "40", "rate_changes": [
+            {"from": "2027-04-01", "rate": "50"}, {"from": "", "rate": ""}, {"from": "2027-01-14", "rate": 45}]})
+        self.assertEqual(saved["rate_changes"], [{"from": "2027-01-14", "rate": 45.0}, {"from": "2027-04-01", "rate": 50.0}])
+        self.assertNotIn("rate_changes", web._clean_client({"billing": "day", "rate": 40, "rate_changes": []}))
+        for bad, why in (([{"from": "", "rate": 45}], "date it starts"), ([{"from": "2027-01-14", "rate": ""}], "14/01/2027"),
+                         ([{"from": "2027-01-14", "rate": -1}], "negative"),
+                         ([{"from": "2027-01-14", "rate": 45}, {"from": "2027-01-14", "rate": 50}], "Two new rates")):
+            with self.assertRaisesRegex(ValueError, why):
+                web._clean_client({"rate": 40, "rate_changes": bad})
+
+    def test_by_the_day_each_day_is_charged_at_its_own_rate(self):
+        from tftrack.reports import invoice, invoice_lines
+        store = make_store([{"id": 1, "taskId": 1, "startedAt": self.at(13), "duration": 2 * 3600},
+                            {"id": 2, "taskId": 1, "startedAt": self.at(14), "duration": 3 * 3600}],
+                           tasks=[{"id": 1, "name": "Build", "tag": "HTB"}])
+        inv = invoice(store, "HTB", 2027, 1, "day")
+        inv["rate_changes"] = self.RISE["rate_changes"]
+        lines = invoice_lines(inv, 40)
+        self.assertEqual([(l["detail"], l["hours"], l["rate"], l["amount"]) for l in lines],
+                         [("13/01/2027", 2.0, 40, 80.0), ("14/01/2027", 3.0, 45.0, 135.0)])
+        self.assertEqual([l["week"] for l in lines], ["2027-01-11", "2027-01-11"])   # still one week on the invoice
+
+    def test_a_week_the_rate_changes_in_has_a_line_for_each_rate(self):
+        from tftrack.reports import invoice, invoice_lines
+        store = make_store([{"id": 1, "taskId": 1, "startedAt": self.at(4), "duration": 3600},        # Mon 4th
+                            {"id": 2, "taskId": 1, "startedAt": self.at(11), "duration": 2 * 3600},   # Mon 11th
+                            {"id": 3, "taskId": 1, "startedAt": self.at(15), "duration": 3600},       # Fri 15th: new rate
+                            {"id": 4, "taskId": 1, "startedAt": self.at(18), "duration": 3 * 3600}],  # Mon 18th
+                           tasks=[{"id": 1, "name": "Prog", "tag": "FCY"}])
+        inv = invoice(store, "FCY", 2027, 1, "week")
+        inv["rate_changes"] = self.RISE["rate_changes"]
+        lines = invoice_lines(inv, 40)
+        self.assertEqual([(l["detail"], l["hours"], l["rate"], l["amount"]) for l in lines], [
+            ("W/C 4th Jan 2027", 1.0, 40, 40.0), ("W/C 11th Jan 2027, Mon to Wed", 2.0, 40, 80.0),
+            ("W/C 11th Jan 2027, Thu to Sun", 1.0, 45.0, 45.0), ("W/C 18th Jan 2027", 3.0, 45.0, 135.0)])
+        # evened out: each rate's hours spread over the days it was in force, so every rate keeps its hours
+        even = invoice_lines(inv, 40, smooth=True)
+        self.assertEqual([(l["detail"], l["hours"], l["rate"]) for l in even], [
+            ("W/C 4th Jan 2027", 2.0, 40), ("W/C 11th Jan 2027, Mon to Wed", 1.0, 40),
+            ("W/C 11th Jan 2027, Thu to Sun", 1.0, 45.0), ("W/C 18th Jan 2027", 1.5, 45.0), ("W/C 25th Jan 2027", 1.5, 45.0)])
+        self.assertEqual(sum(l["amount"] for l in even), sum(l["amount"] for l in lines))
+        # with no later rate, nothing changes
+        inv["rate_changes"] = []
+        self.assertEqual([l["detail"] for l in invoice_lines(inv, 40)],
+                         ["W/C 4th Jan 2027", "W/C 11th Jan 2027", "W/C 18th Jan 2027"])
+
+    def test_carried_hours_take_the_rate_of_the_week_they_go_in(self):
+        from tftrack.reports import invoice_lines
+        inv = {"client": "HTB", "style": "day", "start": "2027-01-01", "end": "2027-01-31", "groups": [{"days": [], "billed_s": 0}],
+               "rate_changes": self.RISE["rate_changes"],
+               "allowances": [{"name": "Justin", "scope": "task", "carry": {"unplaced_s": 1800, "by_week": [
+                   {"monday": "2027-01-04", "seconds": 3600}, {"monday": "2027-01-11", "seconds": 3600}]}}]}
+        self.assertEqual([(l["detail"], l["rate"]) for l in invoice_lines(inv, 40)], [
+            ("Carried over, W/C 4th Jan 2027", 40), ("Carried over, W/C 11th Jan 2027", 45.0),   # changes that week: the later
+            ("Carried over from earlier months", 45.0)])                                          # the month's last day
+
+    def test_money_figures_and_hourly_clients(self):
+        from unittest import mock
+        from tftrack import allowance, web
+        from tftrack.reports import money_summary, month_summary
+        store = make_store([{"id": 1, "taskId": 1, "startedAt": self.at(13), "duration": 50 * 60},   # rounds up to 1h
+                            {"id": 2, "taskId": 1, "startedAt": self.at(14), "duration": 2 * 3600},
+                            {"id": 3, "taskId": 2, "startedAt": self.at(12), "duration": 3600},
+                            {"id": 4, "taskId": 2, "startedAt": self.at(20), "duration": 1800},
+                            {"id": 5, "taskId": 3, "startedAt": self.at(20, 13), "duration": 3600}],
+                           tasks=[{"id": 1, "name": "Build", "tag": "HTB"}, {"id": 2, "name": "Design", "tag": "Acme"},
+                                  {"id": 3, "name": "Build", "tag": "Acme"}])
+        conf = {"clients": {"HTB": {"billing": "day", "rounding": "up", "block_minutes": 15, **self.RISE},
+                            "Acme": {"billing": "hourly", **self.RISE}}}
+        m = money_summary(store, date(2027, 1, 1), date(2027, 1, 31), conf["clients"])
+        self.assertEqual({c["client"]: c["amount"] for c in m["by_client"]}, {"HTB": 40.0 + 90.0, "Acme": 40.0 + 22.5 + 45.0})
+        row = next(c for c in month_summary(store, 2027, 1, conf["clients"], {})["clients"] if c["client"] == "HTB")
+        self.assertEqual((row["rate"], row["rate_text"]), (45.0, "£40.00 an hour, £45.00 from 14/01/2027"))
+        # a client invoiced by the hour: a line per task and per rate, saying which days each covers
+        lines, secs = web._bill_lines(store, conf, "Acme", "2027-01")
+        self.assertEqual([(l["description"], l["detail"], l["hours"], l["rate"]) for l in lines], [
+            ("Acme – Build", "14 to 31 January 2027", 1.0, 45.0), ("Acme – Design", "1 to 13 January 2027", 1.0, 40),
+            ("Acme – Design", "14 to 31 January 2027", 0.5, 45.0)])
+        self.assertEqual(web._month_due(store, conf, "Acme", "2027-01")[:2], (secs, 107.5))
+        # what's still to invoice, and the by-the-day client's timesheet
+        with mock.patch.object(web.service, "open_store", return_value=store), \
+                mock.patch.object(web.cfg, "load_config", return_value=conf), \
+                mock.patch.object(allowance, "bank_holidays", return_value=(set(), None)):
+            due = {c["client"]: c for c in web.outstanding(date(2027, 1, 28))["clients"]}
+            self.assertEqual((due["HTB"]["due_value"], due["Acme"]["due_value"]), (130.0, 107.5))
+            page = web.invoice_page(web._invoice({"client": "HTB", "month": "2027-01"}))
+        self.assertIn("at £40.00 an hour, £45.00 from 14/01/2027", page)
+        self.assertIn("The rate changes in this timesheet", page)
+        self.assertIn('data-rates="[[&quot;2027-01-14&quot;, 45.0]]"', page)   # the extras dialog fills in the day's rate
+
+    def test_a_settings_page_from_before_rates_could_change_keeps_them(self):
+        import urllib.request
+        from tftrack import config as cfg, web
+        tmp = Path(tempfile.mkdtemp())
+        old = (cfg.APP_DIR, cfg.CONFIG_PATH, cfg.DB_PATH, cfg.PORT)
+        cfg.APP_DIR, cfg.CONFIG_PATH, cfg.DB_PATH = tmp, tmp / "config.json", tmp / "db.sqlite"
+        server = HTTPServer(("127.0.0.1", 0), web.Handler)
+        cfg.PORT = server.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        save = lambda clients: opener.open(urllib.request.Request(
+            f"http://127.0.0.1:{cfg.PORT}/api/clients", data=json.dumps({"clients": clients}).encode(), method="POST",
+            headers={"X-TFTrack": "1", "Content-Type": "application/json"}))
+        try:
+            save({"HTB": {"billing": "day", "rate": 40, "rate_changes": [{"from": "2027-01-14", "rate": 45}]}})
+            save({"htb": {"billing": "day", "rate": 42}})                     # an old page: it doesn't know about them
+            self.assertEqual(cfg.load_config()["clients"]["htb"]["rate_changes"], [{"from": "2027-01-14", "rate": 45.0}])
+            save({"HTB": {"billing": "day", "rate": 42, "rate_changes": []}})  # today's page: Remove takes them away
+            self.assertNotIn("rate_changes", cfg.load_config()["clients"]["HTB"])
+        finally:
+            server.shutdown()
+            cfg.APP_DIR, cfg.CONFIG_PATH, cfg.DB_PATH, cfg.PORT = old

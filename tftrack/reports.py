@@ -279,22 +279,136 @@ def week_commencing(monday: date) -> str:
     return f"W/C {ordinal(monday.day)} {monday:%b %Y}"
 
 
+# ---------- hourly rates that change from a date ----------
+
+def rate_changes(c: dict | None) -> list[dict]:
+    """A client's later hourly rates, earliest first: [{"from": "YYYY-MM-DD", "rate": 45.0}]. The client's own "rate"
+    is the one in force before the first of them."""
+    return sorted((x for x in (c or {}).get("rate_changes") or [] if x.get("from")), key=lambda x: x["from"])
+
+
+def rate_on(c: dict | None, day: date | str) -> float | None:
+    """A client's hourly rate on a day: the latest change starting on or before it, else the rate it started on."""
+    if not c:
+        return None
+    day = day if isinstance(day, str) else day.isoformat()
+    rate = c.get("rate")
+    for x in rate_changes(c):
+        if x["from"] <= day:
+            rate = x["rate"]
+    return rate
+
+
+def has_rate(c: dict | None) -> bool:
+    """Whether a client has an hourly rate at all, from the start or from a later date."""
+    return bool(c) and (bool(c.get("rate")) or any(x.get("rate") for x in rate_changes(c)))
+
+
+def rate_periods(c: dict | None, start: date, end: date) -> list[tuple[date, date, float | None]]:
+    """The rates in force from start to end (inclusive): [(first day, last day, rate)], earliest first. Just one
+    when the rate doesn't change in between."""
+    out: list[tuple[date, date, float | None]] = []
+    edges = sorted({date.fromisoformat(x["from"]) for x in rate_changes(c)
+                    if start < date.fromisoformat(x["from"]) <= end})
+    first = start
+    for edge in edges + [end + timedelta(days=1)]:
+        rate = rate_on(c, first)
+        if out and out[-1][2] == rate:   # a change to the same rate isn't a change
+            out[-1] = (out[-1][0], edge - timedelta(days=1), rate)
+        else:
+            out.append((first, edge - timedelta(days=1), rate))
+        first = edge
+    return out
+
+
+def rate_text(c: dict | None, start: date, end: date) -> str:
+    """The hourly rate for a stretch of days, in words: "£40.00 an hour", or "£40.00 an hour, £45.00 from
+    15/01/2027" when it changes. Empty if there's no rate at all."""
+    periods = rate_periods(c, start, end)
+    if not any(r for _, _, r in periods):
+        return ""
+    gbp = lambda r: f"£{r:,.2f}" if r else "no rate"
+    out = f"{gbp(periods[0][2])} an hour" if periods[0][2] else "no rate"
+    return out + "".join(f", {gbp(r)} from {a:%d/%m/%Y}" for a, _, r in periods[1:])
+
+
+def _days_text(a: date, b: date) -> str:
+    """The days of a week a line covers: "Mon to Wed", or "Thu" for one day."""
+    return f"{a:%a}" if a == b else f"{a:%a} to {b:%a}"
+
+
+def spread(total: int, weights: list[int], real: list[int], block: int) -> list[int]:
+    """total seconds shared out in proportion to weights, in whole blocks, adding up to exactly total.
+
+    Blocks that don't share out evenly go to the largest remainders, then to the most real time (earlier on a tie);
+    anything short of a whole block goes to the one with the most real time.
+    """
+    units, rest = divmod(total, block)
+    whole = sum(weights)
+    out = [units * w // whole for w in weights]
+    order = sorted(range(len(weights)), key=lambda i: (-(units * weights[i] % whole), -real[i], i))
+    for i in order[:units - sum(out)]:
+        out[i] += 1
+    out = [u * block for u in out]
+    out[min(range(len(weights)), key=lambda i: (-real[i], i))] += rest
+    return out
+
+
+def _smooth_by_rate(inv: dict, c: dict, parts: list[list[tuple]]) -> list[list[int]]:
+    """smooth_weeks for a month the rate changes in. Each rate's hours are spread over the days it was in force, in
+    whole blocks, so the hours charged at each rate stay exactly as worked. parts: each week's rate periods.
+    Returns each week's seconds, one figure per period."""
+    block = (inv.get("block_minutes") or 15) * 60
+    out = [[0] * len(p) for p in parts]
+    for a, b, _ in rate_periods(c, date.fromisoformat(inv["start"]), date.fromisoformat(inv["end"])):
+        members, total = [], 0
+        for i, (g, week) in enumerate(zip(inv["groups"], parts)):
+            for k, (pa, pb, _) in enumerate(week):
+                if a <= pa <= b:
+                    real = sum(d["billed_s"] for d in g["days"] if pa.isoformat() <= d["date"] <= pb.isoformat())
+                    members.append((i, k, (pb - pa).days + 1, real))
+                    total += real
+        if members:
+            shares = spread(total, [m[2] for m in members], [m[3] for m in members], block)
+            for (i, k, _, _), share in zip(members, shares):
+                out[i][k] = share
+    return out
+
+
 def invoice_lines(inv: dict, rate: float | None = None, smooth: bool = False) -> list[dict]:
     """One invoice line per billed day (by-the-day clients) or per week (by-the-week clients).
 
+    rate is the client's hourly rate; any later rates are in inv["rate_changes"] (see rate_on). Each day is charged
+    at the rate in force on it, so a week the rate changes in gets a line for each rate, saying which days it
+    covers. Carried-over hours are charged at the rate of the week they're added to (the later one if it changes
+    that week), or of the month's last day if they're not in a week.
+
     smooth: by-the-week clients only, the weeks evened out (see smooth_weeks).
     """
+    c = {"rate": rate, "rate_changes": inv.get("rate_changes") or []}
+    changes = bool(c["rate_changes"]) and bool(inv.get("start"))
+    end = date.fromisoformat(inv["end"]) if inv.get("end") else None
     lines = []
-    smoothed = smooth_weeks(inv) if smooth and inv["style"] == "week" else None
-
     by_day = inv["style"] != "week"
 
-    def add(who: str, detail: str, seconds: int, day: str | None = None) -> None:
+    parts = []   # by the week: each week's rate periods (just one for a week the rate doesn't change in)
+    for g in inv["groups"] if not by_day else []:
+        monday = date.fromisoformat(g["monday"]) if changes and g.get("monday") else None
+        parts.append(rate_periods(c, monday, monday + timedelta(days=6)) if monday else [])
+    smoothed = by_rate = None
+    if smooth and not by_day:
+        if changes and len(rate_periods(c, date.fromisoformat(inv["start"]), end)) > 1:
+            by_rate = _smooth_by_rate(inv, c, parts)
+        else:
+            smoothed = smooth_weeks(inv)
+
+    def add(who: str, detail: str, seconds: int, day: str | None = None, at: date | str | None = None) -> None:
         if seconds <= 0:
             return
+        r = rate_on(c, at) if changes and at else rate
         hours = round(seconds / 3600, 2)
-        line = {"description": f"{who} Hourly Rate", "detail": detail, "hours": hours, "rate": rate,
-                "amount": pence(hours * rate) if rate else None}
+        line = {"description": f"{who} Hourly Rate", "detail": detail, "hours": hours, "rate": r,
+                "amount": pence(hours * r) if r else None}
         if day and by_day:   # which week a day's line belongs to, so the invoice can show the weeks
             d = date.fromisoformat(day)
             line["week"] = (d - timedelta(days=d.weekday())).isoformat()
@@ -303,15 +417,24 @@ def invoice_lines(inv: dict, rate: float | None = None, smooth: bool = False) ->
     for al in inv.get("allowances") or []:   # carried-over hours added this month, in the weeks with spare room
         who = f"{inv['client']} – {al['name']}" if al["scope"] == "task" else inv["client"]
         for w in al["carry"]["by_week"]:
-            add(who, f"Carried over, {week_commencing(date.fromisoformat(w['monday']))}", w["seconds"], w["monday"])
-        add(who, "Carried over from earlier months", al["carry"]["unplaced_s"])
+            monday = date.fromisoformat(w["monday"])
+            add(who, f"Carried over, {week_commencing(monday)}", w["seconds"], w["monday"],
+                min(monday + timedelta(days=6), end) if end else None)
+        add(who, "Carried over from earlier months", al["carry"]["unplaced_s"], at=end)
     for i, g in enumerate(inv["groups"]):
         if inv["style"] == "week":
-            add(inv["client"], week_commencing(date.fromisoformat(g["monday"])) if g.get("monday") else g["label"],
-                smoothed[i] if smoothed else g["billed_s"])
+            label = week_commencing(date.fromisoformat(g["monday"])) if g.get("monday") else g["label"]
+            if len(parts[i]) > 1:   # the rate changes this week: a line for each rate
+                for k, (a, b, _) in enumerate(parts[i]):
+                    secs = (by_rate[i][k] if by_rate else
+                            sum(d["billed_s"] for d in g["days"] if a.isoformat() <= d["date"] <= b.isoformat()))
+                    add(inv["client"], f"{label}, {_days_text(a, b)}", secs, at=a)
+            else:
+                add(inv["client"], label, by_rate[i][0] if by_rate and by_rate[i] else
+                    smoothed[i] if smoothed else g["billed_s"], at=g.get("monday"))
         else:
             for d in g["days"]:
-                add(inv["client"], f"{date.fromisoformat(d['date']):%d/%m/%Y}", d["billed_s"], d["date"])
+                add(inv["client"], f"{date.fromisoformat(d['date']):%d/%m/%Y}", d["billed_s"], d["date"], d["date"])
     return lines
 
 
@@ -322,7 +445,7 @@ def _client_conf(clients_conf: dict, client: str | None) -> dict | None:
         return None
     for name, c in (clients_conf or {}).items():
         # Monthly-income clients aren't priced per hour; see month_summary.
-        if name.lower() == client.lower() and c.get("rate") and c.get("billing") != "monthly":
+        if name.lower() == client.lower() and has_rate(c) and c.get("billing") != "monthly":
             return c
     return None
 
@@ -330,8 +453,8 @@ def _client_conf(clients_conf: dict, client: str | None) -> dict | None:
 def money_summary(store, start: date, end: date, clients_conf: dict) -> dict:
     """Earnings (paying clients) and imagined value (own-business clients) for a date range.
 
-    Per client, each day's charged time is rounded the same way as its invoices, then priced at its rate.
-    Per task the figures are before rounding, so they can differ from the client totals by a few pence.
+    Per client, each day's charged time is rounded the same way as its invoices, then priced at the rate in force
+    that day. Per task the figures are before rounding, so they can differ from the client totals by a few pence.
     """
     per_client_day: dict[str, dict[str, int]] = {}
     by_task: dict[str, dict] = {}
@@ -343,13 +466,16 @@ def money_summary(store, start: date, end: date, clients_conf: dict) -> dict:
         days = per_client_day.setdefault(r["client"], {})
         days[r["date"]] = days.get(r["date"], 0) + r["seconds"]
         t = by_task.setdefault(r["task"], {"amount": 0.0, "notional": bool(conf.get("notional"))})
-        t["amount"] += r["seconds"] / 3600 * float(conf["rate"])
+        t["amount"] += r["seconds"] / 3600 * float(rate_on(conf, r["date"]) or 0)
     by_client, earned, value = [], 0.0, 0.0
     for client, days in per_client_day.items():
         conf = _client_conf(clients_conf, client)
-        billed = sum(round_seconds(sec, conf.get("block_minutes", 15), conf.get("rounding", "none"))
-                     for sec in days.values())
-        amount = round(billed / 3600 * float(conf["rate"]), 2)
+        billed: dict[float, int] = {}   # time charged at each rate
+        for day, sec in days.items():
+            rate = float(rate_on(conf, day) or 0)
+            billed[rate] = billed.get(rate, 0) + round_seconds(sec, conf.get("block_minutes", 15),
+                                                               conf.get("rounding", "none"))
+        amount = round(sum(secs / 3600 * rate for rate, secs in billed.items()), 2)
         notional = bool(conf.get("notional"))
         by_client.append({"client": client, "amount": amount, "notional": notional})
         if notional:
@@ -401,7 +527,7 @@ def month_summary(store, year: int, month: int, clients_conf: dict, incomes: dic
         elif name.lower() in priced:
             p = priced[name.lower()]
             row.update(kind="imagined" if p["notional"] else "hourly", amount=p["amount"],
-                       rate=float(conf.get("rate")))
+                       rate=rate_on(conf, end) or rate_on(conf, start), rate_text=rate_text(conf, start, end))
             if p["notional"]:
                 value += p["amount"]
             else:

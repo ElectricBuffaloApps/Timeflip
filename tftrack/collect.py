@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 
 from . import areas
 from .allowance import working_days
-from .reports import days_between, targets_summary, timesheet_rows
+from .reports import days_between, rate_on, targets_summary, timesheet_rows
 
 DEFAULT_TERMS_DAYS = 30
 GAP_WORKING_DAYS = 10      # how far back to look for working days with nothing tracked
@@ -146,20 +146,22 @@ def build(store, conf: dict, today: date, owed: dict, month_due, holidays: set[d
             add(f"lieu:{client.lower()}:{banked}", "lieu", "info",
                 f"{client}: {_hm(banked)} in lieu, not yet used",
                 "Add them to a day or week on the area's page and they go on the invoice.",
-                banked / 3600 * cc["rate"] if cc.get("rate") else None, client, action="area")
+                banked / 3600 * rate_on(cc, today) if rate_on(cc, today) else None, client, action="area")
 
     # 4. Time left off invoices that haven't gone out yet.
-    rates = {name.lower(): c.get("rate") for name, c in (conf.get("clients") or {}).items()}
+    settings = {name.lower(): c for name, c in (conf.get("clients") or {}).items()}
     for c in owed["clients"]:
         for mo in c["months"]:
             first, last = _month_dates(mo["month"])
-            secs = sum(r["seconds"] for r in timesheet_rows(store, first, min(last, today), c["client"]) if r["excluded"])
+            left_off = [r for r in timesheet_rows(store, first, min(last, today), c["client"]) if r["excluded"]]
+            secs = sum(r["seconds"] for r in left_off)
             if secs:
-                rate = rates.get(c["client"].lower())
+                cc = settings.get(c["client"].lower())   # each entry at the rate on its day
+                value = sum(r["seconds"] / 3600 * (rate_on(cc, r["date"]) or 0) for r in left_off)
                 add(f"excluded:{c['client'].lower()}:{mo['month']}:{secs}", "excluded", "info",
                     f"{c['client']}: {_hm(secs)} excluded in {_month_label(mo['month'], today)}",
                     "Excluded time isn't charged. Worth a second look before the invoice goes.",
-                    secs / 3600 * rate if rate else None, c["client"], mo["month"], "timesheet")
+                    value if c["priced"] else None, c["client"], mo["month"], "timesheet")
 
     # 5. Working days with nothing tracked at all.
     gaps = _gaps(store, today, holidays)
@@ -190,7 +192,7 @@ def build(store, conf: dict, today: date, owed: dict, month_due, holidays: set[d
                 continue
             short_s = row["target_hours"] * 3600 * pace - row["seconds"]
             if short_s > 0.2 * row["target_hours"] * 3600 * pace:
-                rate = rates.get(row["client"].lower())
+                rate = rate_on(settings.get(row["client"].lower()), today)
                 notional = any(n.lower() == row["client"].lower() and c.get("notional")
                                for n, c in (conf.get("clients") or {}).items())
                 add(f"pace:{row['client'].lower()}:{month}", "pace", "info",

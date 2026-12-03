@@ -446,6 +446,8 @@ table.edit th { text-align: left; font-weight: 600; color: var(--ink-2); font-si
 table.edit td { padding: 4px 6px; }
 table.edit td:first-child { font-weight: 600; }
 table.edit select.name { min-width: 150px; max-width: 100%; }
+.ratechange { display: flex; gap: 4px; align-items: center; margin-top: 6px; white-space: nowrap; }
+.ratechange input[type=number] { width: 80px; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px; }
 .fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .fields label { display: grid; gap: 4px; font-size: 12px; color: var(--ink-2); font-weight: 600; }
@@ -507,6 +509,8 @@ table.edit select.name { min-width: 150px; max-width: 100%; }
   .actions button { flex: 1 1 auto; }
   .allow-extra label { white-space: normal; flex-wrap: wrap; }
   table.edit td:has(.allow-extra), table.edit td:has(> label.check) { grid-column: 1 / -1; }
+  table.edit td:has(.ratechange) { grid-column: 1 / -1; }
+  table.edit td .ratechange input:not([type=checkbox]) { width: auto !important; flex: 1 1 0; }
   .dev-grid { grid-template-columns: minmax(0, 1fr) !important; }
   .dev-step { min-width: 0; }
   input[type=file] { width: 100%; }
@@ -899,6 +903,7 @@ table.edit select.name { min-width: 150px; max-width: 100%; }
         <span class="sub" id="clientMsg"></span>
       </div>
       <p class="note"><b>Own business</b> (e.g. FYPTD): an imagined rate, shown as <b>value</b>, kept apart from money earned and never on timesheets. “By the week” covers every week whose Monday is in the month.</p>
+      <p class="note"><b>New rate from a date</b>: for a rate rise (or cut). Time from that day on is charged at the new rate and earlier time keeps the old one, even on the same timesheet: a week the rate changes in gets a line for each rate. Keep the old rate in the box above it. Invoices already made don't change.</p>
     </section>
 
     <div class="setgroup c12"><span class="lbl">Time and targets</span></div>
@@ -2098,15 +2103,24 @@ $("billAll").onclick = async () => {
 /* extras */
 const X_KINDS = { time: ["Hours", "Rate £ per hour", "0.25"], mileage: ["Miles", "£ per mile", "1"], expense: ["", "Amount £", "1"] };
 function payingClients(s) { return s.clients.filter((c) => { const b = billingFor(c); return !b.notional && b.billing !== "monthly"; }); }
+let xPriceAuto = null;   // the hourly rate filled in: follows the day and month while it's left as it is
+function extraRate() {   // the client's rate on the day done, or at the end of the month if no day is given
+  const month = $("xMonth").value;
+  const day = $("xDay").value || (month ? (() => { const [y, m] = month.split("-").map(Number); return iso(new Date(y, m, 0)); })() : "");
+  return String(rateOn(billingFor($("xClient").value), day) ?? "");
+}
 function extraDefaults() {
   const [qty, price, step] = X_KINDS[$("xKind").value];
   $("xQtyField").classList.toggle("hidden", !qty);
   $("xQtyLabel").textContent = qty; $("xPriceLabel").textContent = price; $("xQty").step = step;
-  const rate = billingFor($("xClient").value).rate;
-  $("xPrice").value = $("xKind").value === "time" ? (rate ?? "") : $("xKind").value === "mileage" ? "0.55" : "";
+  $("xPrice").value = $("xKind").value === "time" ? extraRate() : $("xKind").value === "mileage" ? "0.55" : "";
+  xPriceAuto = $("xKind").value === "time" ? $("xPrice").value : null;
 }
 $("xKind").onchange = extraDefaults;
 $("xClient").onchange = extraDefaults;
+$("xDay").onchange = $("xMonth").onchange = () => {
+  if (xPriceAuto !== null && $("xKind").value === "time" && $("xPrice").value === xPriceAuto) $("xPrice").value = xPriceAuto = extraRate();
+};
 function renderExtras(b) {
   if (!$("xClient").options.length && state) {
     $("xClient").replaceChildren(...payingClients(state).map((c) => el("option", { value: c }, c)));
@@ -2360,6 +2374,11 @@ function billingFor(client) {
   const entry = Object.entries(state?.client_billing || {}).find(([k]) => k.toLowerCase() === (client || "").toLowerCase());
   return entry ? entry[1] : { billing: "hourly", rounding: "none", block_minutes: 15 };
 }
+function rateOn(c, day) {   // a client's hourly rate on a day ("YYYY-MM-DD"): the latest change by then, else its first rate
+  let rate = c.rate ?? null;
+  for (const x of [...(c.rate_changes || [])].sort((a, b) => (a.from < b.from ? -1 : 1))) if (day && x.from <= day) rate = x.rate;
+  return rate;
+}
 function monthBounds() {
   const [y, m] = ($("tsMonth").value || iso(new Date()).slice(0, 7)).split("-").map(Number);
   return [new Date(y, m - 1, 1), new Date(y, m, 0)];
@@ -2409,12 +2428,33 @@ function renderClientRows(s) {
     if (!s.clients.includes(name)) label.append(el("span", { class: "sub" }, " (no tasks yet)"));
     const rate = el("input", { type: "number", min: "0", step: "0.01", placeholder: "optional", "aria-label": `Hourly rate for ${name}` });
     rate.value = c.rate ?? "";
+    // later rates, each from a date: time from that day on is charged at the new rate
+    const rates = el("div"), changes = el("div");
+    const unsaved = () => { $("clientMsg").textContent = "Unsaved changes: click Save invoicing."; };
+    const addChange = (x = {}) => {
+      const row = el("div", { class: "ratechange" });
+      const from = el("input", { type: "date", "aria-label": `Day the new rate for ${name} starts` });
+      from.value = x.from || "";
+      const amount = el("input", { type: "number", min: "0", step: "0.01", "aria-label": `New hourly rate for ${name}` });
+      amount.value = x.rate ?? "";
+      const del = el("button", { type: "button", class: "link", "aria-label": `Remove this rate for ${name}` }, "Remove");
+      del.onclick = () => { row.remove(); unsaved(); };
+      row.append(el("span", { class: "sub" }, "from"), from, el("span", { class: "sub" }, "£"), amount, del);
+      row.read = () => ({ from: from.value, rate: amount.value === "" ? null : Number(amount.value) });
+      changes.append(row);
+      return from;
+    };
+    for (const x of [...(c.rate_changes || [])].sort((a, b) => (a.from < b.from ? -1 : 1))) addChange(x);
+    const more = el("button", { type: "button", class: "link" }, "+ New rate from a date");
+    more.onclick = () => { addChange().focus(); unsaved(); };
+    rates.append(rate, changes, more);
     const own = el("input", { type: "checkbox", "aria-label": `${name} is my own business (imagined rate)` });
     own.checked = !!c.notional;
     const ownLabel = el("label", { class: "check sub" }); ownLabel.append(own, document.createTextNode("imagined rate"));
-    for (const cell of [label, style, rounding, block, rate, ownLabel]) { const td = el("td"); td.append(cell); tr.append(td); }
+    for (const cell of [label, style, rounding, block, rates, ownLabel]) { const td = el("td"); td.append(cell); tr.append(td); }
     tr.read = () => [name, { billing: style.value, rounding: rounding.value, block_minutes: Number(block.value) || 15,
-                             rate: rate.value === "" ? null : Number(rate.value), notional: own.checked }];
+                             rate: rate.value === "" ? null : Number(rate.value), notional: own.checked,
+                             rate_changes: [...changes.children].map((row) => row.read()) }];
     return tr;
   }));
 }
@@ -2724,7 +2764,7 @@ async function loadMonth(auto = false) {
       card.append(inc);
       if (c.carried) card.append(el("div", { class: "meta" }, "Estimate from last month: enter the actual at month end."));
     } else if (c.kind === "hourly" || c.kind === "imagined") {
-      card.append(el("div", { class: "meta" }, `${gbp(c.amount)}${c.kind === "imagined" ? " value" : ""} · ${gbp(c.rate)} an hour`));
+      card.append(el("div", { class: "meta" }, `${gbp(c.amount)}${c.kind === "imagined" ? " value" : ""} · ${c.rate_text || `${gbp(c.rate)} an hour`}`));
     } else {
       card.append(el("div", { class: "meta" }, "No rate set"));
     }
