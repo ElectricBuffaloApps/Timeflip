@@ -1804,7 +1804,7 @@ class ShortWeeksTest(unittest.TestCase):
             self.assertEqual((last["monday"], last["charged_s"], last["spare_s"], last["split"], last["first"]),
                              ("2026-10-26", 0, 6 * h, True, "2026-10-26"))            # empty week: the full 6h short
             page = web.invoice_page(web._invoice({"client": "HTB", "month": "2026-10"}))
-            self.assertIn("Fill short weeks (3h 00m)", page)
+            self.assertIn("Fill short weeks (up to 3h 00m)", page)
             self.assertIn("Week of Mon 26 Oct · 0h 00m charged (nothing in November) · 6h 00m short", page)
             nov = {w["monday"]: w for w in web._invoice({"client": "HTB", "month": "2026-11"})["bank"]["weeks"]}
             self.assertEqual((nov["2026-10-26"]["spare_s"], nov["2026-10-26"]["first"]), (6 * h, "2026-11-01"))

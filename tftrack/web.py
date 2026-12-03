@@ -313,13 +313,27 @@ for (const b of document.querySelectorAll("button.weekagreed")) {
     catch (e) { alert(e.message); }
   });
 }
+// How many banked hours to add: filled in with the most there's room for, which can be changed to less.
+// The hours as a number, or null if cancelled or not a sensible figure (after saying why).
+const askHours = (question, most) => {
+  const max = +(most / 3600).toFixed(2);
+  const said = prompt(`${question}\n\nUp to ${max} hours. Whatever you don't add stays in the bank.`, String(max));
+  if (said === null) return null;
+  const hours = Number(String(said).replace(",", ".").trim());
+  if (!(hours > 0)) { alert("Enter a number of hours, like 1 or 1.5."); return null; }
+  if (hours > max + 0.001) { alert(`Enter ${max} hours or fewer.`); return null; }
+  return hours;
+};
 for (const b of document.querySelectorAll("button.weekfill")) {
   b.addEventListener("click", async () => {
     const box = document.querySelector(".bankbox[data-client]");
+    const hours = askHours(`Week of ${b.dataset.label}: how many hours to add from the bank (${b.dataset.why})?`,
+                           Number(b.dataset.seconds));
+    if (hours === null) return;
     for (const x of document.querySelectorAll("button.weekfill")) x.disabled = true;
     try {
       await post("/api/lieu/use", {client: box.dataset.client, task_id: Number($f("bankTask").value), mode: "day",
-                                   date: b.dataset.date, hours: Number(b.dataset.seconds) / 3600});
+                                   date: b.dataset.date, hours});
       comeBackTo("week-" + b.dataset.week);
     } catch (e) { alert(e.message); for (const x of document.querySelectorAll("button.weekfill")) x.disabled = false; }
   });
@@ -439,8 +453,18 @@ if (bankBox) {
   });
   const fill = $f("bankFill");
   if (fill) fill.addEventListener("click", async () => {
+    const hours = askHours("How many hours in all to add from the bank? They go to the short weeks, earliest first.",
+                           Number(fill.dataset.seconds));
+    if (hours === null) return;
+    let left = Math.round(hours * 3600);
+    const plan = [];   // the earliest short weeks first, until the hours chosen run out
+    for (const p of JSON.parse(fill.dataset.plan)) {
+      const take = Math.min(p.seconds, left);
+      if (take > 0) plan.push({date: p.date, seconds: take});
+      left -= take;
+    }
     fill.disabled = true;
-    try { for (const p of JSON.parse(fill.dataset.plan)) await useBank(p.date, p.seconds / 3600, "day"); location.reload(); }
+    try { for (const p of plan) await useBank(p.date, p.seconds / 3600, "day"); location.reload(); }
     catch (e) { fail(e); setTimeout(() => location.reload(), 2500); }
   });
 }
@@ -741,9 +765,9 @@ def invoice_page(inv: dict) -> str:
         take -= take % 900   # whole quarter hours
         if take > 0:
             full = "to the weekly hours" if take == gap else "all that's banked"
-            out += (f'<button class="weekfill" data-week="{monday.isoformat()}" '
+            out += (f'<button class="weekfill" data-week="{monday.isoformat()}" data-label="{week}" data-why="{full}" '
                     f'data-date="{first_day.get(monday.isoformat(), monday.isoformat())}" data-seconds="{take}">'
-                    f'+ {_hm(take)} from the bank</button><span class="why">{full} · {_hm(banked)} banked</span>')
+                    f'+ Up to {_hm(take)} from the bank</button><span class="why">{full} · {_hm(banked)} banked</span>')
         got, over = agreed.get(monday.isoformat(), 0), over_by_week.get(monday.isoformat(), 0)
         if got or over:   # the week went over: the client may have agreed to pay for some or all of the extra
             label = (f"{_hm(got)} extra agreed and charged · change" if got else f"Charge extra hours ({_hm(over)} over)")
@@ -1050,15 +1074,16 @@ def _bank_box(inv: dict) -> str:
             plan.append({"date": w["first"], "seconds": take})
             fill -= take
     total = sum(p["seconds"] for p in plan)
-    fill_btn = (f'<button class="primary" id="bankFill" data-plan="{esc(json.dumps(plan))}">Fill short weeks ({_hm(total)})</button>'
-                if total else "")
+    fill_btn = (f'<button class="primary" id="bankFill" data-plan="{esc(json.dumps(plan))}" data-seconds="{total}">'
+                f'Fill short weeks (up to {_hm(total)})</button>' if total else "")
     week_opts = "".join(
         f'<option value="{w["first"]}">Week of {date.fromisoformat(w["monday"]):%a %d %b} · ' + _week_charged(w)
         + f'{" · " + _hm(w["spare_s"]) + " short" if w["spare_s"] else "" if w["finished"] else " · not finished yet"}</option>'
         for w in b["weeks"])
     task_opts = "".join(f'<option value="{t["id"]}">{esc(t["name"])}</option>' for t in b["tasks"])
     limit = (f' Finished weeks under {_hm(b["limit_seconds"])} are short, including any with nothing recorded: '
-             f'<b>Fill short weeks</b> tops them up, earliest first.' if b["limit_seconds"] and total else "")
+             f'<b>Fill short weeks</b> tops them up, earliest first: it asks how many hours, so you can add less.'
+             if b["limit_seconds"] and total else "")
     return f"""<div class="carrybox bankbox" data-client="{client}" data-max="{b["seconds"]}">{head}
 <div class="carrybtns">{fill_btn}</div>
 <div class="bankform">
